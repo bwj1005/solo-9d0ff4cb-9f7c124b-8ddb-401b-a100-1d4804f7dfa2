@@ -147,8 +147,20 @@ def build_seed() -> SeedBundle:
     )
 
 
-def headline_inline_payload() -> dict:
-    """返回只含主链路（跨实例取回）的无状态排查请求体，供 /docs 一键演示。"""
+def headline_inline_payload(report_mode: str = "compact") -> dict:
+    """返回只含主链路（跨实例取回）的无状态排查请求体，供 /docs 一键演示。
+
+    ``report_mode="full"`` 时即默认完整报告（含排除明细），
+    ``"compact"`` 时为精简模式示范。
+    """
+    payload = headline_inline_payload_full()
+    payload["title"] = "主链路演示：CNAME 与目标 A 跨实例取回（精简模式）"
+    payload["report_mode"] = report_mode
+    return payload
+
+
+def headline_inline_payload_full() -> dict:
+    """主链路完整内联请求体（默认完整报告，含排除明细）。"""
     seed = build_seed()
     cname_obs = [o for o in seed.captures[seed.resolver_id][1] if o.qname == "www.example.test"]
     a_obs = [o for o in seed.captures[seed.resolver_id][1]

@@ -48,6 +48,25 @@ INV_ID="$(jq -r '.investigation_id' "$TMP_DIR/report.json")"
 echo; echo "==> 6. 按 ID 取回报告：GET /api/v1/investigations/$INV_ID"
 curl -fsS "$BASE_URL/api/v1/investigations/$INV_ID" | jq -r '.investigation_id + "  report_set=" + .report_set_id'
 
+echo; echo "==> 6b. 精简模式首报 + 按报告号查排除明细"
+curl -fsS -X POST "$BASE_URL/api/v1/investigations" \
+  -H 'Content-Type: application/json' \
+  -d "{
+    \"title\": \"curl 演示（精简模式）\",
+    \"resolver_id\": \"$RESOLVER\",
+    \"incident\": {\"root_qname\": \"www.example.test\", \"wrong_values\": [\"203.0.113.66\"]},
+    \"report_mode\": \"compact\"
+  }" > "$TMP_DIR/compact.json"
+jq -r '"  精简报告 \(.investigation_id)  复核依据=\(.review_basis_id)  排除版本数=\(.exclusions.excluded_version_count)（未内联）"' "$TMP_DIR/compact.json"
+jq -r '.segments[] | .qname as $q | .qtype as $qt | .generations[] | .explanations[] | "    候选: [\($q) \($qt)] \(.instance_id)/\(.version_id) R=\(.retrieval_time)"' "$TMP_DIR/compact.json"
+EX_URL="$(jq -r '.exclusions.exclusions_url' "$TMP_DIR/compact.json")"
+curl -fsS "$BASE_URL$EX_URL" > "$TMP_DIR/exclusions.json"
+jq -r '"  排除明细来源=\(.generated_from) 窗口口径=\(.window_boundary) 共 \(.count) 条"' "$TMP_DIR/exclusions.json"
+jq -r '.exclusions[] | "    - [\(.generation_id)] \(.instance_id)/\(.version_id) T0=\(.ttl_original) 原因=\(.failure_reasons|join(","))"' "$TMP_DIR/exclusions.json"
+curl -fsS "$BASE_URL$EX_URL?instance_id=auth-a-02" | jq -r '"  按权威实例 auth-a-02 → \(.count) 条"'
+curl -fsS "$BASE_URL$EX_URL?effective_from=2026-12-06T01:00:00Z&effective_to=2026-12-06T05:00:00Z" \
+  | jq -r '"  按生效时段 [01:00,05:00) → \(.count) 条"'
+
 echo; echo "==> 7. 完整内联请求体可从 GET /api/v1/demo/scenario 复制到 /docs"
 curl -fsS "$BASE_URL/api/v1/demo/scenario" | jq -r '"  内联载荷含 \(.captures|length) 条观测、\(.history|length) 个历史版本"'
 

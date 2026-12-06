@@ -26,9 +26,12 @@ def test_health_docs_and_openapi(client):
     for p in [
         "/api/v1/instances", "/api/v1/history", "/api/v1/captures",
         "/api/v1/investigations", "/api/v1/history/{instance_id}/{version_id}",
+        "/api/v1/investigations/{investigation_id}/exclusions",
         "/api/v1/demo/load-seed", "/api/v1/demo/scenario",
     ]:
         assert p in paths, p
+    params = {p["name"] for p in spec["paths"]["/api/v1/investigations/{investigation_id}/exclusions"]["get"]["parameters"]}
+    assert {"instance_id", "generation_id", "effective_from", "effective_to"} <= params
     assert "DNS" in spec["info"]["title"]
 
 

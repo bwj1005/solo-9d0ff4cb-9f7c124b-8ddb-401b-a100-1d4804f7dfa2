@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -105,6 +107,187 @@ class _Gen:
 
 def _finding(code: str, severity: str, message: str, **details: Any) -> dict[str, Any]:
     return {"code": code, "severity": severity, "message": message, "details": details}
+
+
+# 这些 details 键属于“排除明细”，精简报告不内联，由排除查询端点按需生成。
+_EXCLUSION_DETAIL_KEYS = {"closest_versions", "rejected_candidates", "near_misses", "excluded_versions"}
+
+_FAILURE_REASON_TEXT = {
+    "VALUE_MISMATCH": "记录值与抓包值不一致",
+    "TTL_REMAINING_EXCEEDS_ORIGINAL": "该版本原始 TTL 小于批内观测到的剩余 TTL",
+    "RETRIEVAL_OUTSIDE_EFFECTIVE_WINDOW": "按原始 TTL 反推的取回时刻不在该版本生效时段内",
+    "REFRESH_BEFORE_PREVIOUS_EXPIRY": "取回时刻早于上一缓存代到期，违反“到期前不刷新”",
+}
+
+
+def _compact_finding(finding: dict[str, Any]) -> dict[str, Any]:
+    """精简报告中的诊断：保留类型、严重度、说明与身份字段，去掉排除明细。"""
+    out = {k: finding.get(k) for k in ("code", "severity", "message")}
+    details = dict(finding.get("details") or {})
+    for key in _EXCLUSION_DETAIL_KEYS:
+        details.pop(key, None)
+    out["details"] = details
+    for key in ("segment_id", "generation_id"):
+        if key in finding:
+            out[key] = finding[key]
+    return out
+
+
+def _reject_fingerprint(item: dict[str, Any]) -> str:
+    return json.dumps(
+        [item.get("instance_id"), item.get("version_id"), item.get("revision"), item.get("failure_reasons")],
+        sort_keys=True, ensure_ascii=False,
+    )
+
+
+def report_set_snapshot(report_set: ReportSet) -> dict[str, Any]:
+    """可持久化的报告集合快照（复核依据的一部分）。"""
+    return {
+        "id": report_set.id,
+        "instances": json.loads(json.dumps(report_set.instances, ensure_ascii=False)),
+        "records": json.loads(json.dumps(report_set.records, ensure_ascii=False)),
+        "inline": report_set.inline,
+        "created_at": report_set.created_at,
+    }
+
+
+def restore_report_set(data: dict[str, Any]) -> ReportSet:
+    return ReportSet(
+        id=data["id"],
+        instances=json.loads(json.dumps(data.get("instances", {}), ensure_ascii=False)),
+        records=json.loads(json.dumps(data.get("records", []), ensure_ascii=False)),
+        inline=bool(data.get("inline", False)),
+        created_at=data.get("created_at", ""),
+    )
+
+
+def build_review_basis(
+    *,
+    report_set: ReportSet,
+    observations: list[dict[str, Any]],
+    options: dict[str, Any],
+    incident: Optional[dict[str, Any]],
+    resolver_id: Optional[str],
+    resolver_name: Optional[str],
+    title: Optional[str],
+) -> dict[str, Any]:
+    """精简报告的复核依据：当次采用的报告集合、抓包快照与选项口径。
+
+    这份依据与后续的权威历史更正、抓包替换、进程重启解耦，排除明细
+    始终按它重算，因而与“同资料同选项生成完整报告”一致。
+    """
+    return {
+        "report_set": report_set_snapshot(report_set),
+        "observations": json.loads(json.dumps(observations, ensure_ascii=False)),
+        "options": json.loads(json.dumps(options, ensure_ascii=False)),
+        "incident": json.loads(json.dumps(incident, ensure_ascii=False)) if incident else None,
+        "resolver_id": resolver_id,
+        "resolver_name": resolver_name,
+        "title": title,
+        "observation_count": len(observations),
+        "captured_at": iso_z(),
+    }
+
+
+def full_report_from_basis(basis: dict[str, Any]) -> dict[str, Any]:
+    """按复核依据重算一份**完整**报告（供排除明细按需生成）。"""
+    return analyze_batch(
+        report_set=restore_report_set(basis["report_set"]),
+        observations=json.loads(json.dumps(basis.get("observations", []), ensure_ascii=False)),
+        resolver_id=basis.get("resolver_id"),
+        resolver_name=basis.get("resolver_name"),
+        title=basis.get("title"),
+        incident=basis.get("incident"),
+        options=dict(basis.get("options") or {}),
+        report_mode="full",
+    )
+
+
+def exclusions_from_full_report(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """从完整报告中提取“被排除的版本及理由”，按缓存代/实例排序。
+
+    精简报告的排除端点重算后也走同一函数，保证与同资料同选项的完整报告一致。
+    """
+    rows: list[dict[str, Any]] = []
+    for seg in report.get("segments", []):
+        for gen in seg.get("generations", []):
+            near = {_reject_fingerprint(r) for r in gen.get("near_misses", [])}
+            for rc in gen.get("rejected_candidates", []):
+                reasons = list(rc.get("failure_reasons") or [])
+                rows.append({
+                    **{k: rc.get(k) for k in (
+                        "instance_id", "instance_name", "version_id", "revision",
+                        "record_value", "ttl_original", "valid_from", "valid_to",
+                        "derived_retrieval_time", "derived_retrieval_epoch",
+                    )},
+                    "failure_reasons": reasons,
+                    "reason_text": [_FAILURE_REASON_TEXT.get(r, r) for r in reasons],
+                    "is_near_miss": _reject_fingerprint(rc) in near,
+                    "segment_id": seg.get("segment_id"),
+                    "qname": seg.get("qname"),
+                    "qtype": seg.get("qtype"),
+                    "generation_id": gen.get("generation_id"),
+                    "generation_value": gen.get("value"),
+                    "expiry_time": gen.get("expiry_time"),
+                })
+    rows.sort(key=lambda r: (
+        str(r.get("segment_id")), str(r.get("generation_id")),
+        str(r.get("instance_id")), str(r.get("version_id")), int(r.get("derived_retrieval_epoch") or 0),
+    ))
+    return rows
+
+
+def filter_exclusions(
+    rows: list[dict[str, Any]],
+    *,
+    generation_id: Optional[str] = None,
+    instance_id: Optional[str] = None,
+    effective_from: Optional[int] = None,
+    effective_to: Optional[int] = None,
+    retrieval_from: Optional[int] = None,
+    retrieval_to: Optional[int] = None,
+    qname: Optional[str] = None,
+    qtype: Optional[str] = None,
+    window_boundary: str = "half_open",
+) -> list[dict[str, Any]]:
+    """按报告号之外的维度筛选排除明细（时段按整秒 epoch 比较）。
+
+    版本生效窗口与查询窗口相交即保留；端点口径沿用当次排查的
+    ``window_boundary``（默认半开：``effective_from`` 含、``effective_to`` 不含）。
+    """
+    out = rows
+    if generation_id:
+        out = [r for r in out if r.get("generation_id") == generation_id]
+    if instance_id:
+        out = [r for r in out if r.get("instance_id") == instance_id]
+    if qname:
+        qn = normalize_name(qname)
+        out = [r for r in out if r.get("qname") == qn]
+    if qtype:
+        qt = qtype.strip().upper()
+        out = [r for r in out if r.get("qtype") == qt]
+    if effective_from is not None or effective_to is not None:
+        lo = effective_from
+        hi = effective_to
+        kept = []
+        half_open = window_boundary != "closed"
+        for r in out:
+            vf = epoch_seconds(r["valid_from"]) if r.get("valid_from") else None
+            vt = epoch_seconds(r["valid_to"]) if r.get("valid_to") else None
+            # 版本生效窗口与查询窗口相交才保留；空端点视为无穷远。
+            if hi is not None and vf is not None:
+                if (vf >= hi) if half_open else (vf > hi):
+                    continue
+            if lo is not None and vt is not None:
+                if (vt <= lo) if half_open else (vt < lo):
+                    continue
+            kept.append(r)
+        out = kept
+    if retrieval_from is not None:
+        out = [r for r in out if int(r.get("derived_retrieval_epoch") or 0) >= retrieval_from]
+    if retrieval_to is not None:
+        out = [r for r in out if int(r.get("derived_retrieval_epoch") or 0) <= retrieval_to]
+    return out
 
 
 def _parse_obs(raw: dict[str, Any], index: int) -> _Obs:
@@ -519,6 +702,56 @@ def _build_conclusion(report: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def compact_from_full_report(full: dict[str, Any], *, basis_id: str) -> dict[str, Any]:
+    """把完整报告裁剪为精简模式报告：保留候选、诊断与结论，排除明细留待按需查询。"""
+    segments: list[dict[str, Any]] = []
+    for seg in full["segments"]:
+        gens = []
+        for gen in seg["generations"]:
+            gens.append({
+                **{k: gen.get(k) for k in (
+                    "generation_id", "value", "raw_value", "observation_count", "observation_ids",
+                    "first_at", "last_at", "expiry_time", "ttl_consistency", "status",
+                )},
+                "explanations": gen.get("explanations", []),
+                "candidate_count": gen.get("candidate_count", len(gen.get("explanations", []))),
+                "diagnostics": [_compact_finding(f) for f in gen.get("diagnostics", [])],
+                # 计数保留，便于值班员判断是否需要深挖；明细由排除端点按需生成。
+                "excluded_version_count": len(gen.get("rejected_candidates", [])),
+                "near_miss_count": len(gen.get("near_misses", [])),
+            })
+        segments.append({
+            **{k: seg.get(k) for k in (
+                "segment_id", "qname", "qtype", "role", "observed_values", "observation_count",
+                "observation_ids", "time_range", "status", "hard_capture_conflict", "generation_count",
+            )},
+            "generations": gens,
+            "explanations": list(seg.get("explanations", [])),
+            "diagnostics": [_compact_finding(f) for f in seg.get("diagnostics", [])],
+        })
+
+    excluded_total = sum(g["excluded_version_count"] for s in segments for g in s["generations"])
+    report = {
+        **{k: full.get(k) for k in (
+            "investigation_id", "report_set_id", "report_set_inline", "title", "resolver_id",
+            "resolver_name", "created_at", "options", "incident", "summary", "chains", "conclusion",
+        )},
+        "report_mode": "compact",
+        "review_basis_id": basis_id,
+        "exclusions": {
+            "included": False,
+            "excluded_version_count": excluded_total,
+            "exclusions_url": f"/api/v1/investigations/{full['investigation_id']}/exclusions",
+            "note": "为精简响应未内联排除明细；按报告号查询排除端点即可按需生成（内容与同资料同选项的完整报告一致）。",
+        },
+        "segments": segments,
+        "findings": [_compact_finding(f) for f in full.get("findings", [])],
+        "conclusion": full.get("conclusion", ""),
+        "generation_details_included": False,
+    }
+    return report
+
+
 def analyze_batch(
     *,
     report_set: ReportSet,
@@ -529,11 +762,20 @@ def analyze_batch(
     incident: Optional[dict[str, Any]] = None,
     options: Optional[dict[str, Any]] = None,
     investigation_id: Optional[str] = None,
+    report_mode: str = "full",
+    review_basis_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    """对一批抓包摘要执行整批溯源，返回完整报告 dict（可直接 JSON 序列化）。"""
+    """对一批抓包摘要执行整批溯源，返回报告 dict（可直接 JSON 序列化）。
+
+    ``report_mode="full"`` 为默认完整报告；``"compact"`` 只给候选、诊断与结论，
+    排除明细等深挖内容留待排除查询端点生成。
+    """
     options = options or {}
     incident = incident or {}
     inv_id = investigation_id or f"inv-{uuid.uuid4().hex[:12]}"
+    title = title or incident.get("title")
+    mode = "compact" if str(report_mode).lower() == "compact" else "full"
+    basis_id = review_basis_id or (f"rb-{inv_id}" if mode == "compact" else None)
 
     # 1) 规范化观测并按段分组
     parsed: list[_Obs] = []
@@ -708,12 +950,13 @@ def analyze_batch(
         "investigation_id": inv_id,
         "report_set_id": report_set.id,
         "report_set_inline": report_set.inline,
-        "title": title or incident.get("title"),
+        "title": title,
         "resolver_id": resolver_id,
         "resolver_name": resolver_name,
         "created_at": iso_z(datetime.now(timezone.utc)),
         "options": {"whole_second_decrement": True, **options},
         "incident": incident or None,
+        "report_mode": mode,
         "summary": summary,
         "segments": segments,
         "chains": chains,
@@ -721,6 +964,18 @@ def analyze_batch(
         "conclusion": "",
     }
     report["conclusion"] = _build_conclusion(report)
+    if mode == "compact":
+        compact = compact_from_full_report(report, basis_id=basis_id or f"rb-{inv_id}")
+        compact["report_mode"] = "compact"
+        compact["review_basis"] = {
+            "id": basis_id,
+            "report_set_id": report_set.id,
+            "observation_count": len(observations),
+            "options": report["options"],
+            "note": "本次排查采用的报告集合、抓包与选项已保存为复核依据；"
+                    "排除明细按该依据重算，不受后续历史更正、抓包替换或重启影响。",
+        }
+        return compact
     return report
 
 

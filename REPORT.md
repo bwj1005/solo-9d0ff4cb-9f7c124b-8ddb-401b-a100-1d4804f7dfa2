@@ -1,7 +1,7 @@
 # 实现与实测报告（REPORT）
 
 - 项目：**DNS 答复溯源服务 `dns-answer-trace` v1.0.0**
-- 交付形态：FastAPI 应用 + Dockerfile + docker-compose.yml + 36 个 pytest + 两套演示脚本 + 中文 README/OpenAPI 文档
+- 交付形态：FastAPI 应用 + Dockerfile + docker-compose.yml + 46 个 pytest + 两套演示脚本 + 中文 README/OpenAPI 文档
 - 工作目录：`/workspace`（git 初始提交为空树，全部代码为本次新增，未提交 commit——用户未要求提交）
 - 验证时间：2026-12-06（沙箱内 Python 3.11.2 / Debian 12）
 
@@ -24,7 +24,11 @@
 | 可补报或更正单台实例历史；错误更新保留原历史 | 补报原子写入（未知实例 422、重复版本 409，整批回滚）；`PUT /history/{instance}/{version}` 更正把旧版完整快照写入 `revisions` 审计链、`revision+1`；校验失败 422 且当前记录不变，拒绝事件入 `/history/audit`。测试 `test_correction_keeps_original_and_new_batch_uses_new_set` 全链路锁定 |
 | 整批排查使用同一份报告集合 | 每次排查取 `Store.current_report_set()` 内容哈希快照 `rs-<hash>`；内联请求用 `rs-inline-<hash>`；报告内嵌 `report_set_id` 并持久化，`GET /investigations/{id}` 可复现；更正产生新集合，旧报告不可变（测试断言旧报告仍为旧 TTL/旧 R/旧 rs） |
 | Docker Compose 启动、从 /docs 演示 | `Dockerfile`（python:3.11-slim、非 root、HEALTHCHECK、CMD uvicorn）、`docker-compose.yml`（8000 端口、命名卷 `dns-trace-data`、`DNS_TRACE_STATE_FILE=/data/state.json`、`DNS_TRACE_SEED_DEMO=1`、healthcheck）；根路径中文落地页，`/docs` 为中文 Swagger UI，全部接口有中文 description 与示例；`scripts/demo_walkthrough.sh`、`scripts/demo_api.py` |
-| 完工前核对改动、实测跨实例与冲突、写清实现/实测/余项 | 本报告；36 个测试全部真实运行；两个演示脚本对真实 uvicorn 进程跑通；Compose 文件用真实 Compose 解析器校验；过程中发现并修复 8 类问题（见 §4） |
+| 完工前核对改动、实测跨实例与冲突、写清实现/实测/余项 | 本报告；46 个测试全部真实运行；两个演示脚本对真实 uvicorn 进程跑通；Compose 文件用真实 Compose 解析器校验；过程中发现并修复 9 类问题（见 §4） |
+| **整批排查精简模式**（本轮增量） | `InvestigateRequest.report_mode="compact"`：照常输出候选 / 诊断 / 结论，保存复核依据（`review_basis_id`）；排除明细不内联 |
+| **排除明细按需生成** | `GET /api/v1/investigations/{id}/exclusions`：按报告号 + 缓存代 / 权威实例 / 时段端点 / 取回时刻筛选；与同资料同选项的完整报告逐行一致 |
+| **更正 / 替换抓包 / 重启后仍按当次资料** | 复核依据随状态文件持久化；排除端点按快照重算（`generated_from=review_basis`） |
+| **默认仍完整、已有报告照常查** | 默认 `report_mode=full`；`GET /api/v1/investigations`（可按 mode 过滤）与 `/{id}` 行为不变 |
 
 ---
 
@@ -36,10 +40,10 @@ app/models.py          Pydantic v2 模型 + 语义校验（窗口、值类型、
 app/engine.py          纯函数溯源引擎（不依赖 FastAPI，可单测）
 app/store.py           线程安全 Store：清单/历史/审计/抓包/报告/报告集合快照 + JSON 原子持久化
 app/seed.py            确定性演示场景（固定 2026-12-06 UTC 时间线）
-app/main.py            FastAPI 工厂 create_app(store=...)、21 个路由装饰器（OpenAPI 中 15 个路径 / 20 个操作）、统一错误体、lifespan 种子、中文 OpenAPI
+app/main.py            FastAPI 工厂 create_app(store=...)、22 个路由装饰器（OpenAPI 中 16 个路径 / 21 个操作）、统一错误体、lifespan 种子、中文 OpenAPI
 scripts/demo_api.py    httpx 全流程演示
 scripts/demo_walkthrough.sh  curl+jq 全流程演示
-tests/                 36 个测试（4 个文件）
+tests/                 46 个测试（5 个文件）
 ```
 
 ### 2.1 TTL 反推（服务的数学核心）
@@ -84,6 +88,22 @@ r_expected(i) = E - t_i    # 逐点复核，必须等于实测 r_i
 - `current_report_set()` 以实例+记录的规范化 JSON 的 SHA256 前 12 位命名并缓存
   快照对象；排查报告保存完整结果，`GET /investigations/{id}` 随时取回。
 
+### 2.5 精简模式与复核依据
+
+- `analyze_batch(report_mode=...)` 先按原算法生成完整结果，再裁出精简视图：
+  保留段/缓存代/候选/诊断类型/结论，去掉 `rejected_candidates`、`near_misses`
+  与 `closest_versions`，只留 `excluded_version_count` / `near_miss_count`。
+- 精简报告生成前调用 `build_review_basis()`，把当次 `ReportSet`
+  （`report_set_snapshot`）、抓包批次、`options`、incident 与 resolver 一并
+  固化，分配 `rb-<12hex>`；与报告在 `Store.save_report_with_basis()` 中同一次
+  原子写入 `review_bases`，随状态文件持久化。
+- 排除端点 `GET /investigations/{id}/exclusions`：精简报告 → 用复核依据
+  `full_report_from_basis()` 重算完整结果，再 `exclusions_from_full_report()`
+  提取排除行；完整报告 → 直接取其已存完整结果。两者经同一提取函数，排序与
+  字段一致，因此“同资料同选项”下逐行相同。
+- 查询筛选 `filter_exclusions()` 支持实例 / 缓存代 / 域名 / 类型 / 生效窗口
+  相交 / 取回时刻区间；生效窗口相交按当次 `window_boundary` 解释端点。
+
 ---
 
 ## 三、实测记录（均为本会话真实执行）
@@ -96,19 +116,42 @@ r_expected(i) = E - t_i    # 逐点复核，必须等于实测 r_i
 PYTHONPATH=/tmp/pylibs python3 -m pytest tests -v
 ```
 
-结果（完整 36 项全部 PASSED）：
+结果（完整 46 项全部 PASSED；本轮新增 10 项精简模式测试）：
 
 ```
 ============================= test session starts ==============================
 platform linux -- Python 3.11.2, pytest-8.3.4, pluggy-1.7.0
 configfile: pyproject.toml
-collected 36 items
-tests/test_api.py .............            (13)
+collected 46 items
+tests/test_api.py ...............          (15)
 tests/test_engine.py ............          (12)
+tests/test_compact_mode.py ..........      (10)
 tests/test_normalization.py .........      (9)
 tests/test_persistence.py ..             (2)
-============================== 36 passed in 0.75s ==============================
+============================== 46 passed in 1.97s ==============================
 ```
+
+本轮增量测试（`tests/test_compact_mode.py`，全部真实运行通过）：
+
+- `test_compact_first_report_keeps_candidates_diagnostics_and_conclusion`：
+  精简首报保留候选 / 段状态 / 诊断码 / 中文结论，`rejected_candidates`、
+  `near_misses`、`closest_versions` 均不内联；同请求不带 `report_mode` 仍为完整报告。
+- `test_compact_matches_full_report_on_same_data_and_options`：精简与完整报告
+  的 `report_set_id`、`summary`、`conclusion`、`chains`、候选全集、诊断（码+文案）
+  完全一致；排除端点结果与完整报告的 `rejected_candidates` 逐行相等。
+- `test_exclusions_filters_by_generation_instance_and_time_window` /
+  `test_exclusions_time_window_uses_half_open_boundary`：按缓存代、权威实例、
+  生效时段端点筛选；半开边界下 `valid_to` 恰等于查询起点时不保留。
+- `test_inline_compact_report_supports_exclusions`：内联精简报告同样可查排除明细。
+- `test_correction_after_compact_keeps_original_exclusions`：更正权威历史
+  TTL 300→240 后，旧精简报告排除明细仍为 T0=300 / 旧报告集合，新排查为 240。
+- `test_capture_replace_after_compact_keeps_original_exclusions`：抓包
+  `mode=replace` 后旧报告排除明细不变，新排查只含替换后的 1 条观测。
+- `test_restart_preserves_compact_basis_and_exclusions`：State 文件重启后，
+  复核依据从 `review_bases` 恢复，排除明细与重启前逐行一致，且当前报告集合
+  已是更正后的新集合（证明用的是当次快照而非最新历史）。
+- `test_list_reports_filter_by_mode_and_full_reports_unchanged`：报告列表按
+  `report_mode` 过滤；已有完整报告按其存储的完整结果生成排除明细。
 
 覆盖的关键场景（与题目要求直接对应）：
 
@@ -157,7 +200,9 @@ GET /health → 200
 {"status":"ok","version":"1.0.0","seed_on_start":true,
  "counts":{"instances":7,"history_versions":6,"resolvers":1,"reports":0,"revisions":0}}
 GET /docs → 200 text/html（页面标题“DNS 答复溯源 API”）
-GET /openapi.json → 200，OpenAPI 中 15 个路径（20 个方法操作）全部注册
+GET /openapi.json → 200，OpenAPI 中 16 个路径（21 个方法操作）全部注册
+  （新增 GET /api/v1/investigations/{investigation_id}/exclusions，
+   参数 instance_id/generation_id/qname/qtype/effective_from/effective_to/retrieval_from/retrieval_to 均在文档中）
 ```
 
 `./scripts/demo_walkthrough.sh`（curl+jq）与
@@ -217,15 +262,46 @@ revisions=1`；`GET /investigations` 能列出 5 份报告，`/history/revisions
 内联主链路排查返回 `cross_instance=true、wrong=1`，且内联集合哈希
 `rs-inline-1ea2a5cd1159` 与早先运行完全一致（内容寻址可复现）。
 
-### 3.4 Docker Compose 清单校验（本沙箱无 daemon，见 §5 余项）
+### 3.4 精简模式实机自测（真实 uvicorn 进程 + 状态文件重启）
 
-沙箱内没有 docker 二进制/ socket，且非特权 `unshare -Urm` 被
-`Operation not permitted` 拒绝，无法运行 dockerd。为仍核对交付清单，从
-`download.docker.com` 下载官方 `docker-compose-plugin_5.8.1` deb 并解包出
-真实 Compose 二进制（`Docker Compose version v5.8.1`），执行：
+以 `DNS_TRACE_STATE_FILE=/tmp/state-demo.json DNS_TRACE_SEED_DEMO=1
+python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000` 启动，实测：
+
+```
+1) 同资料同选项各生成一份完整报告与精简报告：
+   full    inv-24b10e3b3e13  set=rs-67e3aac2b597
+   compact inv-3c45018abeea  basis=rb-e9ce6ea43680  set=rs-67e3aac2b597
+   → 两份 exclusions 排序后 diff 完全相同（5 条），
+     summary/conclusion/chains/候选/诊断码与文案亦逐项相同。
+2) GET /investigations/inv-3c45018abeea/exclusions
+   → generated_from=review_basis, window_boundary=half_open, count=5
+   → 按 instance_id=auth-a-02 → 1 条（a-bad-v1, VALUE_MISMATCH）
+   → 按 effective_from=06:00Z&effective_to=08:00Z → 4 条（a-bad-v1 已被时段排除）
+3) PUT /history/auth-a-02/a-bad-v1（TTL 300→240）后：
+   旧精简报告排除明细仍为 a-bad-v1 T0=300、set=rs-67e3aac2b597（diff 无变化）；
+   新完整报告中该版本 rejected_candidates 的 ttl_original=240。
+4) POST /captures mode=replace（只留 1 条 CNAME 观测）后：
+   旧精简报告排除明细 diff 仍无变化。
+5) SIGTERM 停止 → 同状态文件重启：
+   /health reports=4、revisions=1；GET /investigations/inv-3c45018abeea
+   仍返回 report_mode=compact / basis rb-e9ce6ea43680；排除明细 diff 仍无变化；
+   ?report_mode=compact 列表 count=2。
+```
+
+`scripts/demo_api.py` 新增第 6b 步与第 8 步尾部核对，`demo_walkthrough.sh`
+新增 6b 步，二者对真实进程均跑通（EXIT=0）。
+
+### 3.5 Docker Compose 清单校验（本沙箱无 daemon，见 §5 余项）
+
+沙箱内非 root、无 docker socket，且非特权用户命名空间被策略拒绝
+（`unshare -Urm` → Operation not permitted），`dockerd` 直接报
+“needs to be started with root privileges”，无法启动 daemon。为仍核对交付
+清单，从 PyPI 取得真实 Compose 解析器（legacy `docker-compose` 1.29.2 +
+其依赖），执行：
 
 ```bash
-docker-compose -f /workspace/docker-compose.yml config   # EXIT=0
+PYTHONPATH=/tmp/pylibs:/tmp/compose/compose-libs \
+  python3 -m compose -f /workspace/docker-compose.yml config   # EXIT=0
 ```
 
 渲染结果确认：服务 `dns-trace`、`build.context=/workspace dockerfile=Dockerfile`、
@@ -234,11 +310,11 @@ docker-compose -f /workspace/docker-compose.yml config   # EXIT=0
 `restart: unless-stopped` 均被解析接受。`tests/test_persistence.py` 也对
 Compose/Dockerfile/requirements 的关键一致性做了断言并通过。
 
-### 3.5 静态核对
+### 3.6 静态核对
 
 - `python3 -m compileall app scripts tests` 全部通过；
-- 最终 `pytest` 36 passed；
-- 交付文件 22 个（见 `git status`：全部为新增未跟踪文件，`.gitignore` 已忽略
+- 最终 `pytest` 46 passed（新增 `tests/test_compact_mode.py` 10 项）；
+- 交付文件 23 个（见 `git status`：全部为新增未跟踪文件，`.gitignore` 已忽略
   `__pycache__/.pytest_cache` 等）。
 
 ---
@@ -267,20 +343,27 @@ Compose/Dockerfile/requirements 的关键一致性做了断言并通过。
    持久化实测后 `/health` 出现 `instances=1`（只剩更正演示实例）暴露了该
    脚本错误。已把脚本改为 `POST`（merge），并新增
    `test_post_instances_merges_while_put_replaces` 锁定两种语义。
+9. **排除查询的时段筛选初版用闭区间比较**：当版本 `valid_to` 恰等于查询
+   `effective_from` 时仍被保留，与当次排查默认的半开口径不一致。改为按
+   `window_boundary` 判断相交（默认半开），并补测试
+   `test_exclusions_time_window_uses_half_open_boundary` 锁定。
 
 ---
 
 ## 五、余项与限制（如实说明）
 
-1. **Docker 镜像未在本沙箱实际 build/run**：环境无 Docker daemon、无 docker
-   CLI、无 `/run/docker.sock`，且非特权用户命名空间被 seccomp/策略禁止
-   （`unshare -Urm` → Operation not permitted），无法启动 rootless dockerd。
-   已完成的替代验证：真实 Compose v5.8.1 解析 `config` 通过；Dockerfile 的
+1. **Docker 镜像未在本沙箱实际 build/run**：环境为非 root（uid 1001）、无
+   `/run/docker.sock`，非特权用户命名空间被策略禁止（`unshare -Urm` →
+   Operation not permitted）；下载官方 docker 28.0.4 静态二进制后 `dockerd`
+   直接报 “needs to be started with root privileges”，rootless 模式所需的
+   `newuidmap/newgidmap` 也不存在，故无法启动 daemon。已完成的替代验证：
+   真实 Compose 解析器（`docker-compose 1.29.2`）`config` 通过；Dockerfile 的
    基础镜像 `python:3.11-slim-bookworm` 与钉版依赖在本机 Python 3.11.2
-   上按相同版本安装并由 uvicorn 实际运行、36 个测试通过；Dockerfile 仅使用
+   上按相同版本安装并由 uvicorn 实际运行、46 个测试通过；Dockerfile 仅使用
    标准写法与 slim 镜像内自带的 python。**在有 Docker 的环境执行
    `docker compose up --build` 即可做最终镜像级验证**（预期 8000 端口、
-   `/docs`、自动种子均与本地一致）。
+   `/docs`、自动种子均与本地一致；本轮新增的 `/exclusions` 端点与精简模式
+   也在 OpenAPI 中，无需改 Compose 文件）。
 2. **Swagger UI 静态资源走 CDN**：FastAPI 默认从 jsdelivr 加载
    swagger-ui JS/CSS；本沙箱实测 CDN 可达（200），但若评审浏览器处于离线
    网络，/docs 页面框架仍在、OpenAPI JSON 与所有 API 可用；如需完全离线，
@@ -298,6 +381,10 @@ Compose/Dockerfile/requirements 的关键一致性做了断言并通过。
    （这也是 `/api/v1/meta` 与结论中给出的建议）。
 7. 未创建 git commit（用户未要求）；所有改动在工作区，可直接 `git add` 后
    按仓库规范提交。
+8. **精简模式的范围**：复核依据会保存当次抓包批次与报告集合快照，随报告一并
+   占用状态文件空间；当前为单机 JSON 存储，未做快照淘汰/归档策略。排除明细
+   每次查询按依据重算（演示规模毫秒级）；若历史集合非常大，可后续缓存重算
+   结果（以 basis id + 筛选条件为键）。
 
 ---
 

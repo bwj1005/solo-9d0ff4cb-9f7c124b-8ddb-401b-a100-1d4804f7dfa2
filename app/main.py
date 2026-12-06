@@ -11,7 +11,9 @@ Swagger UI 位于 http://localhost:8000/docs 。
 from __future__ import annotations
 
 import os
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Any, Optional
 
 from fastapi import FastAPI, Query, Request
@@ -21,7 +23,13 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.openapi.utils import get_openapi
 
 from . import __version__
-from .engine import analyze_batch
+from .engine import (
+    analyze_batch,
+    build_review_basis,
+    exclusions_from_full_report,
+    filter_exclusions,
+    full_report_from_basis,
+)
 from .models import (
     CapturesBatchIn,
     CorrectionIn,
@@ -30,6 +38,7 @@ from .models import (
     InvestigateRequest,
     InventoryReplaceIn,
 )
+from .normalization import epoch_seconds
 from .seed import build_seed, headline_inline_payload
 from .store import Store, StoreError
 
@@ -65,7 +74,13 @@ def create_app(store: Optional[Store] = None, seed_on_start: Optional[bool] = No
             "- 输出能解释整批抓包的实例 / 版本 / 取回时刻候选，"
             "并标注抓包冲突、漏报实例、历史对不上等问题；\n"
             "- 支持单台实例历史的补报与更正；错误更新原子拒绝、原历史保留；\n"
-            "- 一次整批排查使用同一份报告集合快照。\n\n"
+            "- 一次整批排查使用同一份报告集合快照；\n\n"
+            "**报告详略**：默认 `report_mode=full` 给出完整报告（含被排除版本及理由）。"
+            "整批排查时可选用 `report_mode=compact` 精简模式：照常返回匹配候选、"
+            "诊断类型与结论，并保存当次采用的报告集合、抓包与时段口径作为复核依据；"
+            "排除明细不内联，需要时按报告号调用 "
+            "`GET /api/v1/investigations/{id}/exclusions` 按需生成，"
+            "内容与同资料、同选项的完整报告一致。\n\n"
             "**演示路径**：容器启动已自动载入演示场景 → 打开 `/docs` → "
             "先看 `GET /api/v1/demo/scenario` 的完整内联请求体，或直接调用 "
             "`POST /api/v1/investigations`（示例已含 `resolver-shanghai-01`）。"
@@ -88,7 +103,7 @@ def create_app(store: Optional[Store] = None, seed_on_start: Optional[bool] = No
         {"name": "1. 权威实例清单", "description": "接收 / 查询权威实例清单。"},
         {"name": "2. 历史答复版本", "description": "各实例各版 DNS 答复的生效时段与原始 TTL；补报、更正与审计。"},
         {"name": "3. 递归解析器抓包", "description": "批量上报 / 批查同一递归解析器的抓包摘要。"},
-        {"name": "4. 整批溯源", "description": "核心分析：输出每段答复的实例 / 版本 / 取回时刻候选与诊断。"},
+        {"name": "4. 整批溯源", "description": "核心分析：输出每段答复的实例 / 版本 / 取回时刻候选与诊断；默认完整报告，可选精简模式，排除明细按报告号按需查询。"},
         {"name": "5. 演示与重置", "description": "内置确定性演示场景。"},
     ]
     app.openapi_tags = tags  # type: ignore[attr-defined]
@@ -161,9 +176,19 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
             "ttl_rule": "按整秒扣减：remaining(t)=T0-(t-R)（epoch 整秒）；同一缓存代 E=t+remaining 恒定。",
             "cache_rule": "同一条缓存到期前不会刷新；新缓存代取回时刻不得早于旧代到期时刻。",
             "window_semantics": "默认 [valid_from, valid_to) 半开区间；options.window_boundary=closed 时为闭区间。",
+            "report_modes": {
+                "full": "默认完整报告：含被排除版本及理由（rejected_candidates / near_misses / closest_versions）。",
+                "compact": "精简模式：候选、诊断类型与结论照常；保存复核依据（报告集合+抓包+选项）；"
+                           "排除明细不内联，按 GET /api/v1/investigations/{id}/exclusions 按需生成。",
+            },
+            "exclusion_reason_codes": {
+                "VALUE_MISMATCH": "记录值与抓包值不一致",
+                "TTL_REMAINING_EXCEEDS_ORIGINAL": "该版本原始 TTL 小于批内观测到的剩余 TTL",
+                "RETRIEVAL_OUTSIDE_EFFECTIVE_WINDOW": "反推取回时刻不在该版本生效时段内",
+                "REFRESH_BEFORE_PREVIOUS_EXPIRY": "取回时刻早于上一缓存代到期",
+            },
             "reason_codes": {
-                "CAPTURE_CONFLICT_SAME_INSTANT": "同一整秒同一域名/类型出现互相矛盾的摘要",
-                "CAPTURE_CONFLICT_OVERLAPPING_GENERATIONS": "新缓存代观测早于旧代到期，违反到期前不刷新",
+                "CAPTURE_CONFLICT_SAME_INSTANT": "同一整秒同一域名/类型出现互相矛盾的摘要",                "CAPTURE_CONFLICT_OVERLAPPING_GENERATIONS": "新缓存代观测早于旧代到期，违反到期前不刷新",
                 "CAPTURE_CONFLICT_TTL_SLOPE": "相邻观测 TTL 整秒斜率矛盾（防御性）",
                 "MISSING_INSTANCE_HISTORY": "清单内负责该区域的实例未报送该段历史，疑似漏报",
                 "INSTANCE_NOT_LISTED_OR_NO_HISTORY": "清单无区域覆盖且无任何历史，疑似清单外实例",
@@ -283,6 +308,25 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
                 report_set = store.current_report_set()
 
         incident = req.incident.model_dump(mode="json") if req.incident else None
+        mode = req.report_mode
+        options = req.options.model_dump()
+        # 精简模式先记下当次采用的资料与口径，再生成报告，二者同一次原子保存。
+        basis = None
+        basis_id = None
+        inv_id = None
+        if mode == "compact":
+            inv_id = f"inv-{uuid.uuid4().hex[:12]}"
+            basis_id = f"rb-{uuid.uuid4().hex[:12]}"
+            basis = build_review_basis(
+                report_set=report_set,
+                observations=observations,
+                options={"whole_second_decrement": True, **options},
+                incident=incident,
+                resolver_id=resolver_id,
+                resolver_name=resolver_name,
+                title=req.title,
+            )
+            basis["id"] = basis_id
         report = analyze_batch(
             report_set=report_set,
             observations=observations,
@@ -290,14 +334,23 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
             resolver_name=resolver_name,
             title=req.title,
             incident=incident,
-            options=req.options.model_dump(),
+            options=options,
+            investigation_id=inv_id,
+            report_mode=mode,
+            review_basis_id=basis_id,
         )
-        store.save_report(report)
+        store.save_report_with_basis(report, basis)
         return report
 
     @app.get("/api/v1/investigations", tags=["4. 整批溯源"], summary="列出最近的排查报告")
-    def list_investigations(limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
-        return {"count": len(store.list_reports(limit)), "investigations": store.list_reports(limit)}
+    def list_investigations(
+        limit: int = Query(default=50, ge=1, le=200),
+        report_mode: Optional[str] = Query(default=None, description="按报告详略过滤：full / compact；省略为全部"),
+    ) -> dict[str, Any]:
+        if report_mode is not None and report_mode not in ("full", "compact"):
+            raise StoreError("VALIDATION_ERROR", "report_mode 仅支持 full 或 compact", 422)
+        return {"count": len(store.list_reports(limit, report_mode)),
+                "investigations": store.list_reports(limit, report_mode)}
 
     @app.get("/api/v1/investigations/{investigation_id}", tags=["4. 整批溯源"],
              summary="按 ID 取回历史排查报告（含当时使用的报告集合 ID）")
@@ -306,6 +359,81 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
         if report is None:
             raise StoreError("INVESTIGATION_NOT_FOUND", f"报告 {investigation_id!r} 不存在", 404)
         return report
+
+    @app.get("/api/v1/investigations/{investigation_id}/exclusions",
+             tags=["4. 整批溯源"],
+             summary="按报告号查询被排除的版本及理由（精简报告按需生成排除明细）")
+    def get_exclusions(
+        investigation_id: str,
+        instance_id: Optional[str] = Query(default=None, description="按权威实例筛选。"),
+        generation_id: Optional[str] = Query(default=None, description="按缓存代筛选（如 seg-2-gen-1）。"),
+        qname: Optional[str] = Query(default=None, description="按域名筛选。"),
+        qtype: Optional[str] = Query(default=None, description="按记录类型 A / CNAME 筛选。"),
+        effective_from: Optional[datetime] = Query(default=None, description="生效时段起点（含，ISO 8601）。"),
+        effective_to: Optional[datetime] = Query(default=None, description="生效时段终点（默认不含，ISO 8601）。"),
+        retrieval_from: Optional[datetime] = Query(default=None, description="反推取回时刻起点（含）。"),
+        retrieval_to: Optional[datetime] = Query(default=None, description="反推取回时刻终点（含）。"),
+    ) -> dict[str, Any]:
+        report = store.get_report(investigation_id)
+        if report is None:
+            raise StoreError("INVESTIGATION_NOT_FOUND", f"报告 {investigation_id!r} 不存在", 404)
+
+        mode = report.get("report_mode", "full")
+        if mode == "compact":
+            basis = store.get_review_basis(report.get("review_basis_id", ""))
+            if basis is None:
+                raise StoreError(
+                    "REVIEW_BASIS_NOT_FOUND",
+                    f"精简报告 {investigation_id!r} 的复核依据缺失，无法生成排除明细", 409,
+                )
+            # 关键：按当次保存的资料与选项重算完整报告，再取排除明细。
+            rows = exclusions_from_full_report(full_report_from_basis(basis))
+            boundary = (basis.get("options") or {}).get("window_boundary", "half_open")
+            generated_from = "review_basis"
+        else:
+            rows = exclusions_from_full_report(report)
+            boundary = (report.get("options") or {}).get("window_boundary", "half_open")
+            generated_from = "stored_full_report"
+
+        try:
+            rows = filter_exclusions(
+                rows,
+                generation_id=generation_id,
+                instance_id=instance_id,
+                qname=qname,
+                qtype=qtype,
+                effective_from=epoch_seconds(effective_from) if effective_from else None,
+                effective_to=epoch_seconds(effective_to) if effective_to else None,
+                retrieval_from=epoch_seconds(retrieval_from) if retrieval_from else None,
+                retrieval_to=epoch_seconds(retrieval_to) if retrieval_to else None,
+                window_boundary=boundary,
+            )
+        except ValueError as exc:  # 非法域名 / 类型等筛选值
+            raise StoreError("VALIDATION_ERROR", f"排除查询筛选参数非法：{exc}", 422) from exc
+        return {
+            "investigation_id": investigation_id,
+            "report_mode": mode,
+            "report_set_id": report.get("report_set_id"),
+            "report_set_inline": report.get("report_set_inline", False),
+            "review_basis_id": report.get("review_basis_id"),
+            "generated_from": generated_from,
+            "window_boundary": boundary,
+            "filters": {
+                "instance_id": instance_id, "generation_id": generation_id,
+                "qname": qname, "qtype": qtype,
+                "effective_from": effective_from.isoformat() if effective_from else None,
+                "effective_to": effective_to.isoformat() if effective_to else None,
+                "retrieval_from": retrieval_from.isoformat() if retrieval_from else None,
+                "retrieval_to": retrieval_to.isoformat() if retrieval_to else None,
+            },
+            "count": len(rows),
+            "exclusions": rows,
+            "consistency": {
+                "source": "report_set_snapshot_and_options_used_at_investigation",
+                "note": "排除明细与同样资料、同样选项生成的完整报告一致；"
+                        "权威历史更正、抓包替换或重启后仍使用当次排查采用的资料与时段口径。",
+            },
+        }
 
     # ----------------------------------------------------------------- 5. demo
     @app.post("/api/v1/demo/load-seed", tags=["5. 演示与重置"],

@@ -108,6 +108,8 @@ class Store:
         self.captures: dict[str, dict[str, Any]] = {}  # resolver_id -> {name, observations:[...]}
         self.reports: dict[str, dict[str, Any]] = {}
         self.snapshots: dict[str, ReportSet] = {}
+        # 精简报告的复核依据（当次报告集合快照 + 抓包 + 选项口径），按 id 持久化
+        self.review_bases: dict[str, dict[str, Any]] = {}
         if self.state_file and self.state_file.exists():
             self._load()
 
@@ -123,8 +125,10 @@ class Store:
             "revisions": self.revisions,
             "audit": self.audit[-500:],
             "captures": self.captures,
-            # 报告含完整结果，持久化以便重启后 GET；快照可由记录重建，不持久化
+            # 报告含完整结果，持久化以便重启后 GET；快照可由记录重建，不持久化；
+            # 精简报告的复核依据单独持久化，重启后仍能按当次资料生成排除明细。
             "reports": self.reports,
+            "review_bases": self.review_bases,
         }
         tmp = self.state_file.with_suffix(".json.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
@@ -143,6 +147,7 @@ class Store:
         self.audit = payload.get("audit", [])
         self.captures = payload.get("captures", {})
         self.reports = payload.get("reports", {})
+        self.review_bases = payload.get("review_bases", {})
 
     # ------------------------------------------------------------------ audit
     def _log(self, action: str, instance_id: Optional[str], ok: bool, message: str,
@@ -366,17 +371,35 @@ class Store:
             self.reports[report["investigation_id"]] = report
             self._persist_locked()
 
+    def save_report_with_basis(self, report: dict[str, Any],
+                               basis: Optional[dict[str, Any]] = None) -> None:
+        """保存报告；精简报告同时保存复核依据（同一次原子写入）。"""
+        with self._lock:
+            self.reports[report["investigation_id"]] = report
+            if basis is not None:
+                self.review_bases[basis["id"]] = basis
+            self._persist_locked()
+
+    def get_review_basis(self, basis_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            return self.review_bases.get(basis_id)
+
     def get_report(self, investigation_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
             return self.reports.get(investigation_id)
 
-    def list_reports(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_reports(self, limit: int = 50, report_mode: Optional[str] = None) -> list[dict[str, Any]]:
         with self._lock:
+            rows = self.reports.values()
+            if report_mode in ("full", "compact"):
+                rows = {k: v for k, v in self.reports.items()
+                        if v.get("report_mode", "full") == report_mode}.values()
             return [
                 {"investigation_id": r["investigation_id"], "report_set_id": r["report_set_id"],
                  "title": r.get("title"), "resolver_id": r.get("resolver_id"),
-                 "created_at": r["created_at"], "summary": r["summary"]}
-                for r in sorted(self.reports.values(), key=lambda x: x["created_at"], reverse=True)[:limit]
+                 "created_at": r["created_at"], "report_mode": r.get("report_mode", "full"),
+                 "summary": r["summary"]}
+                for r in sorted(rows, key=lambda x: x["created_at"], reverse=True)[:limit]
             ]
 
     # ------------------------------------------------------------------ demo reset
@@ -389,6 +412,7 @@ class Store:
             self.captures.clear()
             self.reports.clear()
             self.snapshots.clear()
+            self.review_bases.clear()
             for inst in seed.instances:
                 self.instances[inst.instance_id] = canonical_instance(inst)
             for v in seed.versions:

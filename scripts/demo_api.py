@@ -126,8 +126,45 @@ def main() -> None:
         r = client.post("/api/v1/investigations", json=scenario)
         r.raise_for_status()
         inline = r.json()
-        print(f"  报告集合 {inline['report_set_id']}")
+        print(f"  报告集合 {inline['report_set_id']}  详略={inline['report_mode']}")
         print_report_brief(inline)
+
+        hr("6b. 精简模式首报：照常给候选/诊断/结论，排除明细按需查")
+        r = client.post("/api/v1/investigations", json={
+            "title": "值班排查（精简模式）",
+            "resolver_id": RESOLVER,
+            "incident": {"root_qname": "www.example.test", "wrong_values": ["203.0.113.66"]},
+            "report_mode": "compact",
+        })
+        r.raise_for_status()
+        compact = r.json()
+        print(f"  报告 ID={compact['investigation_id']} 复核依据={compact['review_basis_id']} "
+              f"排除版本数={compact['exclusions']['excluded_version_count']}（未内联）")
+        print("  汇总：" + json.dumps(compact["summary"], ensure_ascii=False))
+        for seg in compact["segments"]:
+            for gen in seg["generations"]:
+                for e in gen["explanations"]:
+                    flag = "  <<< 错地址命中" if e.get("is_wrong_value") else ""
+                    print(f"    [候选] {seg['qname']} {seg['qtype']} {gen['generation_id']}: "
+                          f"{e['instance_id']}/{e['version_id']} R={e['retrieval_time']}{flag}")
+        for f in compact["findings"]:
+            if f["severity"] in ("error", "critical"):
+                print(f"    [{f['code']}] {f['message'][:90]}...")
+        print("  结论：" + compact["conclusion"].replace("\n", "\n        "))
+
+        ex_url = compact["exclusions"]["exclusions_url"]
+        ex = client.get(ex_url).json()
+        print(f"\n  GET {ex_url}\n  → 来源={ex['generated_from']} 窗口口径={ex['window_boundary']} "
+              f"共 {ex['count']} 条被排除版本：")
+        for row in ex["exclusions"]:
+            print(f"    - [{row['generation_id']}] {row['instance_id']}/{row['version_id']} "
+                  f"T0={row['ttl_original']} R={row['derived_retrieval_time']} "
+                  f"原因={','.join(row['failure_reasons'])}")
+        by_inst = client.get(ex_url, params={"instance_id": "auth-a-02"}).json()
+        by_win = client.get(ex_url, params={
+            "effective_from": "2026-12-06T01:00:00Z", "effective_to": "2026-12-06T05:00:00Z"}).json()
+        print(f"  按权威实例 auth-a-02 → {by_inst['count']} 条；"
+              f"按生效时段 [01:00,05:00) → {by_win['count']} 条")
 
         hr("7. 抓包冲突专项（同一秒矛盾 + TTL 斜率冲突）")
         conflict_payload = {
@@ -206,6 +243,13 @@ def main() -> None:
         old_e = old_report["segments"][0]["explanations"][0]
         print(f"  旧报告 {r_before['investigation_id']} 不可变：仍为 T0={old_e['ttl_original']} "
               f"R={old_e['retrieval_time']} / 集合 {old_report['report_set_id']}")
+
+        # 精简报告的排除明细在历史更正后仍按当次资料（旧 TTL=300）
+        ex_after = client.get(compact["exclusions"]["exclusions_url"]).json()
+        bad_row = next((row for row in ex_after["exclusions"] if row["version_id"] == "a-bad-v1"), None)
+        if bad_row:
+            print(f"  精简报告 {compact['review_basis_id']} 的排除明细仍按当次资料："
+                  f"a-bad-v1 T0={bad_row['ttl_original']} 集合={ex_after['report_set_id']}")
 
         hr("完成")
         print(f"  Swagger UI 演示入口：{BASE_URL}/docs")

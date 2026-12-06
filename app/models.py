@@ -237,6 +237,9 @@ def _looks_like_ip(v: str) -> bool:
         return False
 
 
+ReportMode = Literal["full", "compact"]
+
+
 class InvestigateRequest(BaseModel):
     """批量溯源请求。
 
@@ -255,8 +258,7 @@ class InvestigateRequest(BaseModel):
             "incident": {"root_qname": "www.example.test", "wrong_values": ["203.0.113.66"]},
         },
         {
-            "title": "内联整批排查示例",
-            "instances": [
+            "title": "内联整批排查示例",            "instances": [
                 {"instance_id": "auth-cname-01", "name": "CNAME主", "zones": ["example.test"]},
                 {"instance_id": "auth-a-02", "name": "A上海", "zones": ["cdn.example.net"]},
             ],
@@ -274,6 +276,12 @@ class InvestigateRequest(BaseModel):
             ],
             "incident": {"root_qname": "www.example.test", "wrong_values": ["203.0.113.66"]},
         },
+        {
+            "title": "上海递归解析器错地址事件（精简模式）",
+            "resolver_id": "resolver-shanghai-01",
+            "incident": {"root_qname": "www.example.test", "wrong_values": ["203.0.113.66"]},
+            "report_mode": "compact",
+        },
     ]})
 
     title: Optional[str] = Field(default=None, description="本次排查标题。")
@@ -286,6 +294,15 @@ class InvestigateRequest(BaseModel):
     observations: Optional[list[CaptureObservationIn]] = Field(default=None, description="captures 的别名。")
     incident: Optional[IncidentHintIn] = Field(default=None)
     options: AnalysisOptionsIn = Field(default_factory=AnalysisOptionsIn)
+    report_mode: ReportMode = Field(
+        default="full",
+        description=(
+            "报告详略。full=默认完整报告（含排除明细）；"
+            "compact=精简模式：照常给出匹配候选、诊断类型与结论，"
+            "并保存复核依据；排除明细（被排除的版本及理由）不内联，"
+            "按报告号查 GET /api/v1/investigations/{id}/exclusions 时按需生成。"
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_source(self) -> "InvestigateRequest":

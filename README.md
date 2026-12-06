@@ -8,6 +8,12 @@
 本项目用 **FastAPI** 实现该溯源能力，并提供 **Docker Compose** 一键启动与
 可直接点击试用的 **Swagger UI（`/docs`）**。
 
+> **报告详略**：默认 `report_mode=full` 给完整报告（含被排除版本及理由）。
+> 整批排查可选用 `report_mode=compact` **精简模式**：照常给出匹配候选、
+> 诊断类型与结论，同时保存当次采用的报告集合 / 抓包 / 时段口径作为复核依据；
+> 排除明细不内联，需要时按报告号查
+> `GET /api/v1/investigations/{id}/exclusions` 按需生成。详见 §4.5。
+
 ---
 
 ## 1. 核心思路（TTL 反推 + 整批一致性）
@@ -97,7 +103,10 @@ docker compose down -v
 3. 请求体选择第一个示例（`resolver_id = resolver-shanghai-01` 且带错地址线索），
    或直接粘贴 `GET /api/v1/demo/scenario` 返回的完整内联载荷；
 4. Execute，查看 `summary`、`segments[].generations[].explanations`、
-   `chains`、`findings` 与中文 `conclusion`。
+   `chains`、`findings` 与中文 `conclusion`；
+5. 请求体第三个示例是**精简模式**（`report_mode=compact`）：首报只给候选 /
+   诊断 / 结论，再用返回的 `exclusions_url` 调
+   `GET /api/v1/investigations/{id}/exclusions` 查看被排除的版本及理由。
 
 命令行等价演示：
 
@@ -124,7 +133,7 @@ DNS_TRACE_SEED_DEMO=1 uvicorn app.main:app --host 127.0.0.1 --port 8000
 DNS_TRACE_STATE_FILE=./.data/state.json DNS_TRACE_SEED_DEMO=1 \
   uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-pytest -q                                   # 36 个测试
+pytest -q                                   # 46 个测试
 ```
 
 > 本仓库开发环境为 Debian 12 + Python 3.11；`requirements.txt` 钉死了与
@@ -154,8 +163,9 @@ pytest -q                                   # 36 个测试
 | `POST /api/v1/captures` | 批量上报某递归解析器抓包摘要（`append` 幂等 / `replace`） |
 | `GET /api/v1/captures?resolver_id=` | **批查**抓包摘要（按时刻排序）；省略则列出解析器 |
 | `GET /api/v1/resolvers` | 已上报抓包的解析器列表 |
-| `POST /api/v1/investigations` | **核心：整批溯源**（有状态 `resolver_id` 或全内联） |
-| `GET /api/v1/investigations` / `GET /api/v1/investigations/{id}` | 报告列表 / 按 ID 取回不可变报告 |
+| `POST /api/v1/investigations` | **核心：整批溯源**（有状态 `resolver_id` 或全内联；`report_mode=full` 默认 / `compact` 精简） |
+| `GET /api/v1/investigations` / `GET /api/v1/investigations/{id}` | 报告列表（`report_mode` 可过滤）/ 按 ID 取回不可变报告 |
+| `GET /api/v1/investigations/{id}/exclusions` | **按报告号查询被排除的版本及理由**（可按缓存代 / 权威实例 / 时段端点筛选） |
 | `POST /api/v1/demo/load-seed` | 重置并载入内置演示场景 |
 | `GET /api/v1/demo/scenario` | 主链路的完整内联请求体（可直接粘贴） |
 | `GET /api/v1/demo/seed` | 演示场景完整定义 |
@@ -281,6 +291,62 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
 同一 `observation_id` 重复上报幂等；同 ID 不同内容 → 409。`mode=replace`
 清空该解析器旧摘要后写入。
 
+### 4.5 精简模式与排除明细（按需生成）
+
+整批排查默认返回完整报告。当一批同名 DNS 记录历史版本很多、值班员只想先看
+“可能的来源”时，在请求体加 `"report_mode": "compact"`：
+
+```bash
+curl -sS -X POST http://localhost:8000/api/v1/investigations \
+  -H 'Content-Type: application/json' -d '{
+    "resolver_id": "resolver-shanghai-01",
+    "incident": {"root_qname": "www.example.test", "wrong_values": ["203.0.113.66"]},
+    "report_mode": "compact"
+  }' > /tmp/compact.json
+```
+
+精简首报仍然给出：
+
+- `segments[].generations[].explanations`：能解释整批抓包的候选（实例 / 版本 /
+  TTL 原值 / 取回时刻 / 错地址标记）；
+- `summary`、`chains`、`findings`（诊断类型与说明）与中文 `conclusion`；
+- `exclusions.included=false` 及 `excluded_version_count`：提示有多少被排除版本，
+  并给出 `exclusions_url`。
+
+不内联的是**排除明细**（`rejected_candidates` / `near_misses` /
+  `closest_versions` 等具体版本与失败理由），查到具体实例时再按报告号取：
+
+```bash
+INV=$(jq -r .investigation_id /tmp/compact.json)
+curl -sS "http://localhost:8000/api/v1/investigations/$INV/exclusions" | jq .
+curl -sS "http://localhost:8000/api/v1/investigations/$INV/exclusions?instance_id=auth-a-02" | jq .
+curl -sS "http://localhost:8000/api/v1/investigations/$INV/exclusions?generation_id=seg-2-gen-1" | jq .
+curl -sS "http://localhost:8000/api/v1/investigations/$INV/exclusions?effective_from=2026-12-06T06:00:00Z&effective_to=2026-12-06T08:00:00Z" | jq .
+```
+
+排除端点每行含：`instance_id / version_id / revision / record_value /
+ttl_original / valid_from / valid_to / derived_retrieval_time /
+failure_reasons`（附中文 `reason_text`）、`is_near_miss`、所属
+`segment_id / generation_id / expiry_time`。筛选参数：
+
+| 参数 | 说明 |
+| --- | --- |
+| `instance_id` | 只查某台权威实例的排除版本 |
+| `generation_id` | 只查某个缓存代（如 `seg-2-gen-1`） |
+| `qname` / `qtype` | 按域名 / 记录类型 |
+| `effective_from` / `effective_to` | 版本生效窗口与查询窗口**相交**才保留；端点口径沿用当次 `window_boundary`（默认半开） |
+| `retrieval_from` / `retrieval_to` | 按反推取回时刻筛选 |
+
+**一致性保证**：精简报告在生成时把当次采用的报告集合快照、抓包批次与选项
+（含 `window_boundary`）保存为**复核依据**（`review_basis_id`，随状态文件
+持久化）。排除端点按这份依据**重算**，结果与“同样资料、同样选项生成的完整
+报告”逐行一致（`generated_from=review_basis`）。因此之后更正权威历史、替换
+抓包或重启服务，追查仍用当次排查的资料和时段口径。完整报告的排除明细直接取自
+其存储的完整结果（`generated_from=stored_full_report`）。
+
+已有报告照常查询：`GET /api/v1/investigations` 列出全部（`report_mode` 过滤），
+`GET /api/v1/investigations/{id}` 返回不可变原文。
+
 ---
 
 ## 5. 配置与持久化
@@ -292,7 +358,7 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
 | `DNS_TRACE_LOG_LEVEL` | `info` | uvicorn 日志级别 |
 
 状态文件原子写入（临时文件 + `os.replace`），保存实例清单、当前历史、
-更正审计、抓包摘要与已生成报告；重启自动恢复（已实测）。
+更正审计、抓包摘要、已生成报告与精简报告的复核依据；重启自动恢复（已实测）。
 
 ---
 
@@ -307,7 +373,7 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
 │   ├── engine.py          # 缓存代聚类、候选匹配、冲突/漏报/错配诊断、链路与结论
 │   ├── store.py           # 线程安全存储、JSON 持久化、更正审计、报告集合快照
 │   └── seed.py            # 确定性演示场景
-├── tests/                 # 36 个 pytest（引擎场景 + HTTP 工作流 + 持久化）
+├── tests/                 # 46 个 pytest（引擎场景 + HTTP 工作流 + 精简模式 + 持久化）
 ├── scripts/
 │   ├── demo_api.py        # httpx 端到端演示（跨实例/冲突/更正）
 │   └── demo_walkthrough.sh# curl+jq 演示
